@@ -1,0 +1,779 @@
+diff --git a/agent_system/environments/env_manager.py b/agent_system/environments/env_manager.py
+index ab09dff..1513fb6 100644
+--- a/agent_system/environments/env_manager.py
++++ b/agent_system/environments/env_manager.py
+@@ -133,25 +133,77 @@ class SearchEnvironmentManager(EnvironmentManagerBase):
+ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
+     def __init__(self, envs, projection_f, config):
+         self.memory = SimpleMemory()
++        self.use_progress_anchor = bool(
++            getattr(getattr(config, "algorithm", None), "gigpo", {}).get("progress_anchor", False)
++            if hasattr(config, "algorithm") else False
++        )
++        self.progress_states = []
+         super().__init__(envs, projection_f, config)
+-    
++
++    @staticmethod
++    def _normalize_obj_name(raw: str) -> str:
++        tokens = raw.strip().rstrip(".!").split()
++        while tokens and tokens[-1].isdigit():
++            tokens.pop()
++        return "_".join(tokens).lower() if tokens else "obj"
++
++    def _init_progress_states(self, batch_size: int):
++        self.progress_states = [
++            {"holding": "none", "mods": set(), "lit": 0, "put": 0}
++            for _ in range(batch_size)
++        ]
++
++    def _update_progress_state(self, idx: int, obs_text: str):
++        st = self.progress_states[idx]
++        low = obs_text.lower()
++        if "you pick up the " in low:
++            seg = low.split("you pick up the ", 1)[1].split(" from ", 1)[0]
++            st["holding"] = self._normalize_obj_name(seg)
++        elif "you put the " in low:
++            st["holding"] = "none"
++            st["put"] = min(st["put"] + 1, 2)
++        for verb in ("heat", "cool", "clean", "slice"):
++            marker = f"you {verb} the "
++            if marker in low:
++                seg = low.split(marker, 1)[1].split(" using ", 1)[0].split(" with ", 1)[0]
++                st["mods"].add(f"{verb}:{self._normalize_obj_name(seg)}")
++        if "you turn on the " in low:
++            st["lit"] = 1
++        elif "you turn off the " in low:
++            st["lit"] = 0
++
++    def _build_anchors(self, text_obs: List[str]) -> List[str]:
++        if not self.use_progress_anchor:
++            return text_obs
++        anchors = []
++        for i, obs_i in enumerate(text_obs):
++            st = self.progress_states[i]
++            mods_str = ",".join(sorted(st["mods"])) if st["mods"] else "none"
++            sig = f"h={st['holding']}|m={mods_str}|l={st['lit']}|p={st['put']}"
++            anchors.append(f"{obs_i} || [STAGE:{sig}]")
++        return anchors
++
+     def reset(self, kwargs):
+         text_obs, image_obs, infos = self.envs.reset()
+         self.gamefile = parse_gamefile(infos)
+         # initialize the history buffer
+         self.memory.reset(batch_size = len(text_obs))
++        self._init_progress_states(len(text_obs))
+         self.tasks = []
+         self.pre_text_obs = text_obs
+         self.extract_task(text_obs)
+ 
+         full_text_obs = self.build_text_obs(text_obs, self.envs.get_admissible_commands, init=True)
+-        return {'text': full_text_obs, 'image': image_obs, 'anchor': text_obs}, infos
+-    
++        return {'text': full_text_obs, 'image': image_obs, 'anchor': self._build_anchors(text_obs)}, infos
++
+     def step(self, text_actions: List[str]):
+         actions, valids = self.projection_f(text_actions, self.envs.get_admissible_commands)
+         text_obs, image_obs, rewards, dones, infos = self.envs.step(actions)
+         self.memory.store({'text_obs': self.pre_text_obs, 'action': actions})
+         self.pre_text_obs = text_obs
++        if self.use_progress_anchor:
++            for i, obs_i in enumerate(text_obs):
++                self._update_progress_state(i, obs_i)
+ 
+         full_text_obs = self.build_text_obs(text_obs, self.envs.get_admissible_commands)
+         if infos[0].get("extra.gamefile") is None:
+@@ -161,7 +213,7 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
+         for i, info in enumerate(infos):
+             info['is_action_valid'] = to_numpy(valids[i])
+ 
+-        next_observations = {'text': full_text_obs, 'image': image_obs, 'anchor': text_obs}
++        next_observations = {'text': full_text_obs, 'image': image_obs, 'anchor': self._build_anchors(text_obs)}
+         rewards = to_numpy(rewards)
+         dones = to_numpy(dones)
+ 
+diff --git a/agent_system/multi_turn_rollout/rollout_loop.py b/agent_system/multi_turn_rollout/rollout_loop.py
+index d79e678..7c43be9 100644
+--- a/agent_system/multi_turn_rollout/rollout_loop.py
++++ b/agent_system/multi_turn_rollout/rollout_loop.py
+@@ -190,38 +190,27 @@ class TrajectoryCollector:
+     def preprocess_batch(
+         self,
+         gen_batch: DataProto, 
+-        obs: Dict, 
++        obs: Dict,
++        active_indices: np.ndarray = None,
+     ) -> DataProto:
+         """
+-        Process a batch of observation samples, converting environment observations into model-processable format.
+-        
+-        Parameters:
+-            gen_batch (DataProto): Batch data containing original prompts
+-            obs (Dict): Environment observation dictionary
+-                - 'text' (None or List[str]): Text observation data
+-                - 'image' (np.ndarray or torch.Tensor): Image observation data
+-                - 'anchor' (None or Any): Anchor observation without any histories or additional info. (for GiGPO only).
+-        
+-        Returns:
+-            DataProto: Contains processed batch data with preserved metadata
++        Process a batch (or active subset) of observation samples into model-processable format.
+         """
+-        batch_size = len(gen_batch.batch['input_ids'])
++        if active_indices is None:
++            indices = range(len(gen_batch.batch['input_ids']))
++        else:
++            indices = [int(i) for i in active_indices]
+         processed_samples = []
+-        
+-        # Process each sample in parallel
+-        for item in range(batch_size):
+-            # Extract per-sample observations
++
++        for item in indices:
+             processed = self.preprocess_single_sample(
+                 item=item,
+                 gen_batch=gen_batch,
+                 obs=obs,
+             )
+             processed_samples.append(processed)
+-        
+-        # Aggregate batch data
++
+         batch = collate_fn(processed_samples)
+-        
+-        # Create DataProto with preserved metadata
+         new_batch = DataProto.from_single_dict(
+             data=batch,
+             meta_info=gen_batch.meta_info
+@@ -287,30 +276,25 @@ class TrajectoryCollector:
+             gen_batch: DataProto, 
+             actor_rollout_wg, 
+             envs: EnvironmentManagerBase,
++            is_train: bool = True,
+             ) -> DataProto:
+         """
+         Collects trajectories through parallel agent-environment agent_loop.
+-        Parameters:
+-            gen_batch (DataProto): Initial batch with prompts to start the agent_loop
+-            actor_rollout_wg (WorkerGroup): Worker group containing the actor model for policy decisions
+-            envs (EnvironmentManagerBase): Environment manager containing parallel environment instances
+-        
+-        Returns:
+-            total_batch_list (List[Dict]): List of trajectory data for each environment
+-            episode_rewards (np.ndarray): Total rewards for each environment
+-            episode_lengths (np.ndarray): Total steps for each environment
+-            success (Dict[str, np.ndarray]): Success samples for each environment
+-            traj_uid (np.ndarray): Trajectory unique identifiers
++        Supports EA-GiGPO Module 3:
++        - active_only: only run tokenization and vLLM generation on active (~is_done) envs.
++        - stuck_patience (train-only): early-stop trajectories stuck in consecutive zero-progress steps.
+         """
+-
+         batch_size = len(gen_batch.batch)
++        active_only = bool(self.config.env.rollout.get("active_only", False))
++        stuck_patience = int(self.config.env.rollout.get("stuck_patience", 0)) if is_train else 0
++        stuck_penalty = float(self.config.env.rollout.get("stuck_penalty", 0.0)) if is_train else 0.0
+ 
+         # Initial observations from the environment
+         obs, infos = envs.reset(kwargs=gen_batch.non_tensor_batch.pop('env_kwargs', None))
+ 
+         lenght_obs = len(obs['text']) if obs['text'] is not None else len(obs['image'])
+         assert len(gen_batch.batch) == lenght_obs, f"gen_batch size {len(gen_batch.batch)} does not match obs size {lenght_obs}"
+-        
++
+         if self.config.env.rollout.n > 0: # env grouping
+             uid_batch = []
+             for i in range(batch_size):
+@@ -328,11 +312,28 @@ class TrajectoryCollector:
+         episode_lengths = np.zeros(batch_size, dtype=np.float32)
+         episode_rewards = np.zeros(batch_size, dtype=np.float32)
+         tool_callings = np.zeros(batch_size, dtype=np.float32)
++
++        stuck_counts = np.zeros(batch_size, dtype=np.int32)
++        early_stopped_stuck = np.zeros(batch_size, dtype=bool)
++        actual_gen_calls = 0
++        vanilla_gen_calls = 0
++
+         # Trajectory collection loop
+         for _step in range(self.config.env.max_steps):
+             active_masks = np.logical_not(is_done)
++            active_indices = np.where(active_masks)[0]
++            if len(active_indices) == 0:
++                break
++
++            vanilla_gen_calls += batch_size
++            cur_anchors = obs.get('anchor', obs.get('text'))
+ 
+-            batch = self.preprocess_batch(gen_batch=gen_batch, obs=obs)
++            if active_only:
++                actual_gen_calls += len(active_indices)
++                batch = self.preprocess_batch(gen_batch=gen_batch, obs=obs, active_indices=active_indices)
++            else:
++                actual_gen_calls += batch_size
++                batch = self.preprocess_batch(gen_batch=gen_batch, obs=obs)
+ 
+             batch_keys_to_pop = ["input_ids", "attention_mask", "position_ids"]
+             non_tensor_batch_keys_to_pop = ["raw_prompt_ids"]
+@@ -352,65 +353,104 @@ class TrajectoryCollector:
+             # pad to be divisible by dp_size
+             batch_input_padded, pad_size = pad_dataproto_to_divisor(batch_input, actor_rollout_wg.world_size)
+             batch_output_padded = actor_rollout_wg.generate_sequences(batch_input_padded)
+-            # # unpad
+             batch_output = unpad_dataproto(batch_output_padded, pad_size=pad_size)
+ 
+-            batch.non_tensor_batch['uid'] = uid_batch
+-            batch.non_tensor_batch['traj_uid'] = traj_uid
++            if active_only:
++                batch.non_tensor_batch['uid'] = uid_batch[active_indices]
++                batch.non_tensor_batch['traj_uid'] = traj_uid[active_indices]
++            else:
++                batch.non_tensor_batch['uid'] = uid_batch
++                batch.non_tensor_batch['traj_uid'] = traj_uid
+ 
+             batch = batch.union(batch_output)
+-            
+-            text_actions = self.tokenizer.batch_decode(batch.batch['responses'], skip_special_tokens=True)
+-            
++            decoded_actions = self.tokenizer.batch_decode(batch.batch['responses'], skip_special_tokens=True)
++
++            if active_only:
++                text_actions = ["" for _ in range(batch_size)]
++                for local_k, env_i in enumerate(active_indices):
++                    text_actions[env_i] = decoded_actions[local_k]
++            else:
++                text_actions = decoded_actions
++
+             next_obs, rewards, dones, infos = envs.step(text_actions)
+ 
+-            
+             if len(rewards.shape) == 2:
+                 rewards = rewards.squeeze(1)
+             if len(dones.shape) == 2:
+-                # dones is numpy, delete a dimension
+                 dones = dones.squeeze(1)
++            rewards = np.array(rewards, dtype=np.float32, copy=True)
++            dones = np.array(dones, dtype=bool, copy=True)
++            assert len(rewards) == batch_size, f"env should return rewards for all environments, got {len(rewards)} rewards for {batch_size} environments"
+ 
+-            if 'is_action_valid' in infos[0]:
+-                batch.non_tensor_batch['is_action_valid'] = np.array([info['is_action_valid'] for info in infos], dtype=bool)
+-            else:
+-                batch.non_tensor_batch['is_action_valid'] = np.ones(batch_size, dtype=bool)
++            # Training-only stuck-loop early termination
++            if stuck_patience > 0:
++                next_anchors = next_obs.get('anchor', next_obs.get('text'))
++                for env_i in active_indices:
++                    if dones[env_i]:
++                        stuck_counts[env_i] = 0
++                        continue
++                    valid_i = bool(infos[env_i].get('is_action_valid', True))
++                    cur_a = str(cur_anchors[env_i]) if cur_anchors is not None else ""
++                    nxt_a = str(next_anchors[env_i]) if next_anchors is not None else ""
++                    is_noop = (not valid_i) or (nxt_a == cur_a) or ("nothing happens" in nxt_a.lower())
++                    if is_noop:
++                        stuck_counts[env_i] += 1
++                    else:
++                        stuck_counts[env_i] = 0
++                    if stuck_counts[env_i] >= stuck_patience:
++                        dones[env_i] = True
++                        early_stopped_stuck[env_i] = True
++                        if stuck_penalty > 0.0:
++                            rewards[env_i] -= stuck_penalty
+ 
+             if 'tool_calling' in infos[0]:
+                 tool_callings[active_masks] += np.array([info['tool_calling'] for info in infos], dtype=np.float32)[active_masks]
+-            # Create reward tensor, only assign rewards for active environments
+-            # episode_rewards += torch_to_numpy(rewards) * torch_to_numpy(active_masks)
+             episode_rewards[active_masks] += torch_to_numpy(rewards)[active_masks]
+             episode_lengths[active_masks] += 1
+ 
+-            assert len(rewards) == batch_size, f"env should return rewards for all environments, got {len(rewards)} rewards for {batch_size} environments"
+-            batch.non_tensor_batch['rewards'] = torch_to_numpy(rewards, is_object=True)
+-            batch.non_tensor_batch['active_masks'] = torch_to_numpy(active_masks, is_object=True)
+-            
+-            # Update episode lengths for active environments
+-            batch_list: list[dict] = to_list_of_dict(batch)
+-
+-            for i in range(batch_size):
+-                total_batch_list[i].append(batch_list[i])
+-                total_infos[i].append(infos[i])
++            if active_only:
++                if 'is_action_valid' in infos[0]:
++                    batch.non_tensor_batch['is_action_valid'] = np.array([infos[i]['is_action_valid'] for i in active_indices], dtype=bool)
++                else:
++                    batch.non_tensor_batch['is_action_valid'] = np.ones(len(active_indices), dtype=bool)
++                batch.non_tensor_batch['rewards'] = np.array([rewards[i] for i in active_indices], dtype=object)
++                batch.non_tensor_batch['active_masks'] = np.array([True for _ in active_indices], dtype=object)
++                batch_list: list[dict] = to_list_of_dict(batch)
++                for local_k, env_i in enumerate(active_indices):
++                    total_batch_list[env_i].append(batch_list[local_k])
++                    total_infos[env_i].append(infos[env_i])
++            else:
++                if 'is_action_valid' in infos[0]:
++                    batch.non_tensor_batch['is_action_valid'] = np.array([info['is_action_valid'] for info in infos], dtype=bool)
++                else:
++                    batch.non_tensor_batch['is_action_valid'] = np.ones(batch_size, dtype=bool)
++                batch.non_tensor_batch['rewards'] = torch_to_numpy(rewards, is_object=True)
++                batch.non_tensor_batch['active_masks'] = torch_to_numpy(active_masks, is_object=True)
++                batch_list: list[dict] = to_list_of_dict(batch)
++                for i in range(batch_size):
++                    total_batch_list[i].append(batch_list[i])
++                    total_infos[i].append(infos[i])
+ 
+-            # Update done states
+             is_done = np.logical_or(is_done, dones)
+-                
+-            # Update observations for next step
+             obs = next_obs
+ 
+-            # Break if all environments are done
+             if is_done.all():
+                 break
+-        
++
++        self._last_rollout_eff_metrics = {
++            "rollout/active_gen_calls": float(actual_gen_calls),
++            "rollout/vanilla_gen_calls": float(vanilla_gen_calls),
++            "rollout/active_step_savings_ratio": float(1.0 - actual_gen_calls / max(vanilla_gen_calls, 1)),
++            "rollout/early_stop_stuck_ratio": float(np.mean(early_stopped_stuck)),
++        }
++
+         success: Dict[str, np.ndarray] = envs.success_evaluator(
+                     total_infos=total_infos,
+                     total_batch_list=total_batch_list,
+                     episode_rewards=episode_rewards, 
+                     episode_lengths=episode_lengths,
+                     )
+-        
++
+         return total_batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings
+     
+     def dynamic_multi_turn_loop(
+@@ -519,6 +559,7 @@ class TrajectoryCollector:
+                 gen_batch=gen_batch,
+                 actor_rollout_wg=actor_rollout_wg,
+                 envs=envs,
++                is_train=is_train,
+             )
+         assert len(total_batch_list) == len(total_episode_rewards)
+         assert len(total_batch_list) == len(total_episode_lengths)
+@@ -535,5 +576,7 @@ class TrajectoryCollector:
+             traj_uid=total_traj_uid,
+             tool_callings=totoal_tool_callings,
+         )
++        if hasattr(self, "_last_rollout_eff_metrics"):
++            gen_batch_output.meta_info["rollout_efficiency_metrics"] = dict(self._last_rollout_eff_metrics)
+         
+         return gen_batch_output
+diff --git a/gigpo/core_gigpo.py b/gigpo/core_gigpo.py
+index 116dab9..719eab9 100644
+--- a/gigpo/core_gigpo.py
++++ b/gigpo/core_gigpo.py
+@@ -146,9 +146,19 @@ def compute_gigpo_outcome_advantage(token_level_rewards: torch.Tensor,
+                                    mode: str = "mean_norm",
+                                    enable_similarity: bool = False,
+                                    similarity_thresh: float = 0.95,
++                                   shrinkage_tau: float = 0.0,
++                                   std_floor: float = 0.0,
++                                   adv_clip: float = None,
++                                   step_entropy: torch.Tensor = None,
++                                   entropy_gate_alpha: float = 0.0,
++                                   entropy_gate_min: float = 0.5,
++                                   entropy_gate_max: float = 2.0,
++                                   return_metrics: bool = False,
+                                    ):
+     """
+-    Compute the advantages for GiGPO (https://arxiv.org/abs/2505.10978).
++    Compute advantages for GiGPO and EA-GiGPO (Entropy- & State-Aware GiGPO).
++    When shrinkage_tau=0, std_floor=0, adv_clip=None, entropy_gate_alpha=0,
++    behavior is identical to vanilla GiGPO (https://arxiv.org/abs/2505.10978).
+     """
+     if mode == "mean_std_norm":
+         remove_std = False
+@@ -156,21 +166,99 @@ def compute_gigpo_outcome_advantage(token_level_rewards: torch.Tensor,
+         remove_std = True
+     else:
+         raise ValueError(f"Unknown mode: {mode}")
+-    
+-    # Compute episode relative advantages (Eq. 3 in the paper).
+-    episode_advantages = episode_norm_reward(token_level_rewards, response_mask, index, traj_index, epsilon, remove_std)
+-    
+-    # Anchor state grouping (Eq. 6 in the paper).
+-    step_group_uids = build_step_group(anchor_obs, index, enable_similarity, similarity_thresh)
+ 
+-    # Compute step relative advantages (Eq. 7 in the paper).
+-    step_advantages = step_norm_reward(step_rewards, response_mask, step_group_uids, epsilon, remove_std)
+-
+-    # Compute joint advantages (Eq. 8 in the paper).
++    # Episode-level relative advantages (with optional std_floor to prevent all-fail noise spikes).
++    episode_advantages = episode_norm_reward(
++        token_level_rewards, response_mask, index, traj_index,
++        epsilon=epsilon, remove_std=remove_std, std_floor=std_floor,
++    )
++
++    # Anchor state grouping.
++    step_group_uids, group_stats = build_step_group(
++        anchor_obs, index, enable_similarity, similarity_thresh, return_stats=True
++    )
++
++    # Step-level relative advantages (with optional Bayesian shrinkage + std_floor).
++    step_advantages = step_norm_reward(
++        step_rewards, response_mask, step_group_uids,
++        epsilon=epsilon, remove_std=remove_std,
++        shrinkage_tau=shrinkage_tau, std_floor=std_floor,
++    )
++
++    # Joint advantages.
+     scores = episode_advantages + step_advantage_w * step_advantages
++
++    # EA-GiGPO Module 2: mean-preserving trajectory-relative step-entropy gating.
++    gate_stats = {}
++    if entropy_gate_alpha > 0.0 and step_entropy is not None:
++        gates = compute_step_entropy_gates(
++            step_entropy=step_entropy,
++            traj_index=traj_index,
++            alpha=entropy_gate_alpha,
++            gate_min=entropy_gate_min,
++            gate_max=entropy_gate_max,
++            epsilon=epsilon,
++        )
++        scores = scores * gates.unsqueeze(-1)
++        gate_stats = {
++            "ea_gigpo/entropy_gate_mean": gates.mean().item(),
++            "ea_gigpo/entropy_gate_std": gates.std(unbiased=False).item(),
++            "ea_gigpo/entropy_gate_max": gates.max().item(),
++            "ea_gigpo/entropy_gate_min": gates.min().item(),
++        }
++
++    # EA-GiGPO Module 1c: symmetric safety clip on final advantages.
++    if adv_clip is not None and adv_clip > 0.0:
++        scores = torch.clamp(scores, min=-float(adv_clip), max=float(adv_clip)) * response_mask
++
++    if return_metrics:
++        valid_adv = scores[response_mask.bool()] if response_mask.any() else scores.flatten()
++        diag = {
++            "ea_gigpo/step_group_avg_size": group_stats["avg_size"],
++            "ea_gigpo/step_group_nontrivial_ratio": group_stats["nontrivial_ratio"],
++            "ea_gigpo/adv_abs_max": valid_adv.abs().max().item() if valid_adv.numel() > 0 else 0.0,
++            "ea_gigpo/adv_std": valid_adv.std(unbiased=False).item() if valid_adv.numel() > 1 else 0.0,
++        }
++        diag.update(gate_stats)
++        return scores, scores, diag
+     return scores, scores
+ 
+ 
++def compute_step_entropy_gates(
++    step_entropy: torch.Tensor,
++    traj_index: np.array,
++    alpha: float = 0.5,
++    gate_min: float = 0.5,
++    gate_max: float = 2.0,
++    epsilon: float = 1e-6,
++) -> torch.Tensor:
++    """
++    Compute mean-preserving, trajectory-relative step-entropy gates.
++    High-entropy decision forks within a trajectory receive higher weight;
++    low-entropy boilerplate steps receive lower weight, while mean(gate)==1 per trajectory.
++    """
++    with torch.no_grad():
++        ent = step_entropy.float()
++        gates = torch.ones_like(ent)
++        traj2locs = defaultdict(list)
++        for i, tid in enumerate(traj_index):
++            traj2locs[tid].append(i)
++        for locs in traj2locs.values():
++            if len(locs) < 2:
++                continue
++            idx_t = torch.tensor(locs, dtype=torch.long, device=ent.device)
++            h = ent[idx_t]
++            h_mean = h.mean()
++            h_std = h.std(unbiased=False)
++            if h_std.item() < 1e-5:
++                continue
++            z = (h - h_mean) / (h_std + epsilon)
++            g = torch.clamp(1.0 + alpha * z, min=gate_min, max=gate_max)
++            g = g / g.mean().clamp_min(epsilon)
++            gates[idx_t] = g
++    return gates.to(dtype=step_entropy.dtype)
++
++
+ def episode_norm_reward(token_level_rewards: torch.Tensor,
+                         response_mask: torch.Tensor,
+                         index: np.array,
+@@ -178,6 +266,7 @@ def episode_norm_reward(token_level_rewards: torch.Tensor,
+                         epsilon: float = 1e-6,
+                         remove_std: bool = True,
+                         compute_mean_std_cross_steps: bool = True,
++                        std_floor: float = 0.0,
+                         ):
+     """
+     Compute episode-level advantage using mean-std normalization for GiGPO.
+@@ -234,13 +323,14 @@ def episode_norm_reward(token_level_rewards: torch.Tensor,
+             if remove_std:
+                 scores[i] = scores[i] - id2mean[index[i]]
+             else:
+-                scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
++                denom = torch.clamp(id2std[index[i]], min=std_floor) + epsilon if std_floor > 0.0 else (id2std[index[i]] + epsilon)
++                scores[i] = (scores[i] - id2mean[index[i]]) / denom
+         episode_advantages = scores.unsqueeze(-1).tile([1, response_length]) * response_mask
+ 
+     return episode_advantages
+ 
+ 
+-def build_step_group(anchor_obs: np.array, index: np.array, enable_similarity: bool = False, similarity_thresh: float = 0.95, summarize: bool = False):
++def build_step_group(anchor_obs: np.array, index: np.array, enable_similarity: bool = False, similarity_thresh: float = 0.95, summarize: bool = False, return_stats: bool = False):
+     """
+     Group observations by index and then cluster identical observations within each index group.
+     Assigns a unique step_group_uid (UUID) to each cluster.
+@@ -327,7 +417,13 @@ def build_step_group(anchor_obs: np.array, index: np.array, enable_similarity: b
+ 
+     if summarize:
+         summarize_group_size(group_size)
+-    print(f"Avg size of step-level group: {np.mean(group_size)}")
++    avg_size = float(np.mean(group_size)) if group_size else 0.0
++    nontrivial_steps = sum(s for s in group_size if s >= 2)
++    total_steps = sum(group_size)
++    nontrivial_ratio = float(nontrivial_steps / total_steps) if total_steps > 0 else 0.0
++    print(f"Avg size of step-level group: {avg_size}")
++    if return_stats:
++        return step_group_uids, {"avg_size": avg_size, "nontrivial_ratio": nontrivial_ratio}
+     return step_group_uids
+ 
+ 
+@@ -336,6 +432,8 @@ def step_norm_reward(step_rewards: torch.Tensor,
+                       index: np.array,
+                       epsilon: float = 1e-6,
+                       remove_std: bool = True,
++                      shrinkage_tau: float = 0.0,
++                      std_floor: float = 0.0,
+                       ):
+     """
+     Compute step-level advantage using mean-std normalization for GiGPO.
+@@ -375,11 +473,20 @@ def step_norm_reward(step_rewards: torch.Tensor,
+                 print(f"len(id2score[idx]): {len(id2score[idx])}")
+                 raise ValueError(f"no score in prompt index: {idx}")
+         for i in range(bsz):
++            n_g = len(id2score[index[i]])
++            if n_g <= 1:
++                scores[i] = 0.0
++                continue
+             if remove_std:
+-                scores[i] = scores[i] - id2mean[index[i]]
++                adv_i = scores[i] - id2mean[index[i]]
+             else:
+-                scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
++                denom = torch.clamp(id2std[index[i]], min=std_floor) + epsilon if std_floor > 0.0 else (id2std[index[i]] + epsilon)
++                adv_i = (scores[i] - id2mean[index[i]]) / denom
++            if shrinkage_tau > 0.0:
++                weight_g = float(n_g - 1) / (float(n_g - 1) + float(shrinkage_tau))
++                adv_i = adv_i * weight_g
++            scores[i] = adv_i
+         step_advantages = scores.unsqueeze(-1).tile([1, response_length]) * response_mask
+-    
++
+     return step_advantages
+ 
+diff --git a/verl/trainer/config/ppo_trainer.yaml b/verl/trainer/config/ppo_trainer.yaml
+index d0f68ba..7b61a0b 100644
+--- a/verl/trainer/config/ppo_trainer.yaml
++++ b/verl/trainer/config/ppo_trainer.yaml
+@@ -252,6 +252,13 @@ algorithm:
+     mode: "mean_norm" # "mean_norm" or "mean_std_norm"
+     enable_similarity: False # whether to use similarity-based anchor state grouping in GiGPO (supported for text-only tasks)
+     similarity_thresh: 0.95 # similarity threshold for GiGPO (0.0, 1.0)
++    progress_anchor: False # EA-GiGPO Module 1a: append task-stage progress signature to anchor_obs to prevent state aliasing
++    shrinkage_tau: 0.0 # EA-GiGPO Module 1b: Bayesian confidence shrinkage w_g=(n_g-1)/(n_g-1+tau); 0.0 disables
++    std_floor: 0.0 # EA-GiGPO Module 1b: variance floor on group std to prevent noise-amplification spikes (e.g. 0.25); 0.0 disables
++    adv_clip: null # EA-GiGPO Module 1c: symmetric clip on final advantage (e.g. 5.0); null disables
++    entropy_gate_alpha: 0.0 # EA-GiGPO Module 2: trajectory-relative step-entropy gating strength (e.g. 0.5); 0.0 disables
++    entropy_gate_min: 0.5 # lower clamp for step-entropy gate multiplier
++    entropy_gate_max: 2.0 # upper clamp for step-entropy gate multiplier
+   filter_groups: # DAPO from https://arxiv.org/abs/2503.14476
+     enable: False
+     max_num_gen_batches: 10
+@@ -299,6 +306,9 @@ env:
+     num_gpus: 0
+   rollout:
+     n: 1 # the group number of envs (for GRPO and GiGPO).
++    active_only: False # EA-GiGPO Module 3a: only run vLLM generation on active (~is_done) environments
++    stuck_patience: 0 # EA-GiGPO Module 3b: early-stop training trajectory after K consecutive zero-progress steps (0 disables)
++    stuck_penalty: 0.0 # optional terminal penalty subtracted when early-stopped due to stuck loop
+   alfworld:
+     eval_dataset: eval_in_distribution
+   search:
+diff --git a/verl/trainer/ppo/ray_trainer.py b/verl/trainer/ppo/ray_trainer.py
+index d85e23a..83c1249 100644
+--- a/verl/trainer/ppo/ray_trainer.py
++++ b/verl/trainer/ppo/ray_trainer.py
+@@ -343,7 +343,7 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
+         data.batch["advantages"] = advantages
+         data.batch["returns"] = returns
+     elif adv_estimator == AdvantageEstimator.GiGPO:
+-        advantages, returns = core_gigpo.compute_gigpo_outcome_advantage(
++        advantages, returns, gigpo_diag = core_gigpo.compute_gigpo_outcome_advantage(
+             token_level_rewards=data.batch['token_level_rewards'], # for episode group reward computing
+             step_rewards=data.batch['step_rewards'], # for step group reward computing
+             response_mask=data.batch['response_mask'],
+@@ -354,9 +354,18 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
+             mode=gigpo_mode,
+             enable_similarity=gigpo_enable_similarity,
+             similarity_thresh=gigpo_similarity_thresh,
++            shrinkage_tau=kwargs.get("gigpo_shrinkage_tau", 0.0),
++            std_floor=kwargs.get("gigpo_std_floor", 0.0),
++            adv_clip=kwargs.get("gigpo_adv_clip", None),
++            step_entropy=data.batch.get("step_entropy", None),
++            entropy_gate_alpha=kwargs.get("gigpo_entropy_gate_alpha", 0.0),
++            entropy_gate_min=kwargs.get("gigpo_entropy_gate_min", 0.5),
++            entropy_gate_max=kwargs.get("gigpo_entropy_gate_max", 2.0),
++            return_metrics=True,
+             )
+         data.batch['advantages'] = advantages
+         data.batch['returns'] = returns
++        data.meta_info['ea_gigpo_metrics'] = gigpo_diag
+     else:
+         raise NotImplementedError
+     return data
+@@ -1085,6 +1094,8 @@ class RayPPOTrainer:
+                                                                 envs=self.envs,
+                                                                 is_train=True,
+                                                                 )
++                        if "rollout_efficiency_metrics" in gen_batch_output.meta_info:
++                            metrics.update(gen_batch_output.meta_info.pop("rollout_efficiency_metrics"))
+                     if self.config.algorithm.adv_estimator == AdvantageEstimator.REMAX:
+                         with _timer("gen_max", timing_raw):
+                             gen_baseline_batch = deepcopy(gen_batch)
+@@ -1147,6 +1158,10 @@ class RayPPOTrainer:
+                         entropy_loss = agg_loss(loss_mat=entropys, loss_mask=response_masks, loss_agg_mode=loss_agg_mode)
+                         old_log_prob_metrics = {"actor/entropy_loss": entropy_loss.detach().item()}
+                         metrics.update(old_log_prob_metrics)
++                        # Preserve per-step mean token entropy for EA-GiGPO Module 2 (zero extra GPU cost)
++                        step_token_counts = response_masks.sum(dim=-1).clamp_min(1.0)
++                        step_entropy = (entropys * response_masks).sum(dim=-1) / step_token_counts
++                        batch.batch["step_entropy"] = step_entropy.detach()
+                         old_log_prob.batch.pop("entropys")
+                         batch = batch.union(old_log_prob)
+ 
+@@ -1231,9 +1246,17 @@ class RayPPOTrainer:
+                             pf_ppo_weight_pow=self.config.algorithm.pf_ppo.weight_pow,
+                             step_advantage_w=self.config.algorithm.gigpo.step_advantage_w,
+                             gigpo_mode=self.config.algorithm.gigpo.mode,
+-                            gigpo_enable_similarity= self.config.algorithm.gigpo.enable_similarity,
++                            gigpo_enable_similarity=self.config.algorithm.gigpo.enable_similarity,
+                             gigpo_similarity_thresh=self.config.algorithm.gigpo.similarity_thresh,
++                            gigpo_shrinkage_tau=self.config.algorithm.gigpo.get("shrinkage_tau", 0.0),
++                            gigpo_std_floor=self.config.algorithm.gigpo.get("std_floor", 0.0),
++                            gigpo_adv_clip=self.config.algorithm.gigpo.get("adv_clip", None),
++                            gigpo_entropy_gate_alpha=self.config.algorithm.gigpo.get("entropy_gate_alpha", 0.0),
++                            gigpo_entropy_gate_min=self.config.algorithm.gigpo.get("entropy_gate_min", 0.5),
++                            gigpo_entropy_gate_max=self.config.algorithm.gigpo.get("entropy_gate_max", 2.0),
+                         )
++                        if "ea_gigpo_metrics" in batch.meta_info:
++                            metrics.update(batch.meta_info.pop("ea_gigpo_metrics"))
+ 
+                     # update critic
+                     if self.use_critic:
+diff --git a/verl/utils/checkpoint/fsdp_checkpoint_manager.py b/verl/utils/checkpoint/fsdp_checkpoint_manager.py
+index f598012..c0937dc 100644
+--- a/verl/utils/checkpoint/fsdp_checkpoint_manager.py
++++ b/verl/utils/checkpoint/fsdp_checkpoint_manager.py
+@@ -225,7 +225,10 @@ class FSDPCheckpointManager(BaseCheckpointManager):
+ 
+                     auto_model_cls = AutoModelForCausalLM
+                 elif "ForConditionalGeneration" in model_config.architectures[0]:
+-                    from transformers import AutoModelForVision2Seq
++                    try:
++                        from transformers import AutoModelForVision2Seq
++                    except ImportError:
++                        from transformers import AutoModelForImageTextToText as AutoModelForVision2Seq
+ 
+                     auto_model_cls = AutoModelForVision2Seq
+                 else:
+diff --git a/verl/utils/vllm_utils.py b/verl/utils/vllm_utils.py
+index 3778877..aed6d1b 100644
+--- a/verl/utils/vllm_utils.py
++++ b/verl/utils/vllm_utils.py
+@@ -69,10 +69,22 @@ from typing import List
+ 
+ from msgspec import field
+ from packaging import version as vs
+-from vllm.lora.models import LoRAModel
+-from vllm.lora.request import LoRARequest
+-from vllm.lora.utils import get_adapter_absolute_path
+-from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
++try:
++    from vllm.lora.models import LoRAModel
++except ImportError:
++    LoRAModel = object
++try:
++    from vllm.lora.request import LoRARequest
++except ImportError:
++    LoRARequest = object
++try:
++    from vllm.lora.utils import get_adapter_absolute_path
++except ImportError:
++    get_adapter_absolute_path = None
++try:
++    from vllm.lora.worker_manager import LRUCacheWorkerLoRAManager
++except ImportError:
++    LRUCacheWorkerLoRAManager = None
+ 
+ from verl.third_party.vllm import get_version
+ 
+diff --git a/verl/workers/fsdp_workers.py b/verl/workers/fsdp_workers.py
+index 7d9b8b4..82af52e 100644
+--- a/verl/workers/fsdp_workers.py
++++ b/verl/workers/fsdp_workers.py
+@@ -185,7 +185,11 @@ class ActorRolloutRefWorker(Worker):
+         from torch import optim
+         from torch.distributed.fsdp import CPUOffload, MixedPrecision
+         from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+-        from transformers import AutoConfig, AutoModelForCausalLM, AutoModelForVision2Seq
++        from transformers import AutoConfig, AutoModelForCausalLM
++        try:
++            from transformers import AutoModelForVision2Seq
++        except ImportError:
++            from transformers import AutoModelForImageTextToText as AutoModelForVision2Seq
+ 
+         from verl.utils.model import get_generation_config, print_model_size, update_model_config
+         from verl.utils.torch_dtypes import PrecisionType
+diff --git a/verl/workers/sharding_manager/fsdp_vllm.py b/verl/workers/sharding_manager/fsdp_vllm.py
+index d5249ce..299315d 100644
+--- a/verl/workers/sharding_manager/fsdp_vllm.py
++++ b/verl/workers/sharding_manager/fsdp_vllm.py
+@@ -68,12 +68,21 @@ class FSDPVLLMShardingManager(BaseShardingManager):
+         self.inference_engine = inference_engine
+         # self.model_runner = inference_engine.llm_engine.model_executor.driver_worker.worker.model_runner if inference_engine else None
+ 
+-        if "vllm_v_0_6_3" in str(type(self.inference_engine)) or "vllm_v_0_5_4" in str(type(self.inference_engine)):
+-            # vLLM <= v0.6.3
+-            self.model_runner = self.inference_engine.llm_engine.model_executor.worker.model_runner if self.inference_engine else None
+-        else:
+-            # vLLM > v0.6.3
+-            self.model_runner = self.inference_engine.llm_engine.model_executor.driver_worker.worker.model_runner if self.inference_engine else None
++        self.model_runner = None
++        if self.inference_engine is not None:
++            eng = self.inference_engine.llm_engine
++            me = getattr(eng, "model_executor", None)
++            if me is None and hasattr(eng, "engine_core"):
++                ec = getattr(eng.engine_core, "engine_core", eng.engine_core)
++                me = getattr(ec, "model_executor", None)
++            if me is not None:
++                dw = getattr(me, "driver_worker", None)
++                if dw is not None:
++                    self.model_runner = getattr(getattr(dw, "worker", dw), "model_runner", None)
++                elif hasattr(me, "worker"):
++                    self.model_runner = getattr(me.worker, "model_runner", None)
++            if self.model_runner is None:
++                raise RuntimeError(f"Cannot locate vLLM model_runner on {type(eng)} attrs={dir(eng)}")
+ 
+         self.model_config = model_config
+         self.device_mesh = device_mesh
+@@ -107,7 +116,7 @@ class FSDPVLLMShardingManager(BaseShardingManager):
+             self.gen_random_states = None
+ 
+         self.base_sync_done: bool = 'dummy' not in load_format
+-        if is_version_ge(pkg='vllm', minver='0.7.3'):
++        if is_version_ge(pkg='vllm', minver='0.7.3') and isinstance(self.module._fsdp_wrapped_module, PeftModel):
+             VLLMHijack.hijack()
+ 
+     @GPUMemoryLogger(role="fsdp vllm sharding_manager", logger=logger)

@@ -1,0 +1,5 @@
+>>> [exp2_baseline_gigpo_step60_eval_in_distribution_active_True] Wall-clock time: 385s | Log: /workspace/agentic_rl/logs/eval_exp2_baseline_gigpo_step60_eval_in_distribution_active_True.log
+>>> [exp2_baseline_gigpo_step60_eval_out_of_distribution_active_True] Wall-clock time: 375s | Log: /workspace/agentic_rl/logs/eval_exp2_baseline_gigpo_step60_eval_out_of_distribution_active_True.log
+>>> [exp3_ea_gigpo_step60_eval_in_distribution_active_True] Wall-clock time: 446s | Log: /workspace/agentic_rl/logs/eval_exp3_ea_gigpo_step60_eval_in_distribution_active_True.log
+>>> [exp3_ea_gigpo_step60_eval_out_of_distribution_active_True] Wall-clock time: 452s | Log: /workspace/agentic_rl/logs/eval_exp3_ea_gigpo_step60_eval_out_of_distribution_active_True.log
+>>> [exp3_ea_gigpo_step60_eval_out_of_distribution_active_False] Wall-clock time: 455s | Log: /workspace/agentic_rl/logs/eval_exp3_ea_gigpo_step60_eval_out_of_distribution_active_False.log
